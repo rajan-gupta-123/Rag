@@ -3,7 +3,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -85,6 +85,51 @@ class RagPipelineTests(unittest.TestCase):
         generate.assert_called_once_with("original query", "context")
 
     def test_main_query_mode_does_not_ingest_documents(self):
+        client = object()
+        with (
+            patch(
+                "main.argparse.ArgumentParser.parse_args",
+                return_value=SimpleNamespace(ingest=False),
+            ),
+            patch("main.create_qdrant_client", return_value=client),
+            patch("main.os.getenv", return_value="collection"),
+            patch("builtins.input", side_effect=["question", "exit"]),
+            patch("main.ingest_documents") as ingest,
+            patch("main.answer_question", return_value="answer") as answer_question,
+            patch("builtins.print"),
+        ):
+            main.main()
+
+        ingest.assert_not_called()
+        answer_question.assert_called_once_with("question", client, "collection")
+
+    def test_main_keeps_asking_until_exit(self):
+        client = object()
+        with (
+            patch(
+                "main.argparse.ArgumentParser.parse_args",
+                return_value=SimpleNamespace(ingest=False),
+            ),
+            patch("main.create_qdrant_client", return_value=client),
+            patch("main.os.getenv", return_value="collection"),
+            patch(
+                "builtins.input",
+                side_effect=["first question", " second question ", " EXIT "],
+            ),
+            patch("main.answer_question", side_effect=["answer 1", "answer 2"]) as answer,
+            patch("builtins.print"),
+        ):
+            main.main()
+
+        self.assertEqual(
+            answer.call_args_list,
+            [
+                call("first question", client, "collection"),
+                call("second question", client, "collection"),
+            ],
+        )
+
+    def test_main_skips_blank_input_until_exit(self):
         with (
             patch(
                 "main.argparse.ArgumentParser.parse_args",
@@ -92,14 +137,16 @@ class RagPipelineTests(unittest.TestCase):
             ),
             patch("main.create_qdrant_client", return_value=object()),
             patch("main.os.getenv", return_value="collection"),
-            patch("builtins.input", return_value="question"),
-            patch("main.ingest_documents") as ingest,
-            patch("main.answer_question", return_value="answer"),
-            patch("builtins.print"),
+            patch("builtins.input", side_effect=["   ", "exit"]),
+            patch("main.answer_question") as answer,
+            patch("builtins.print") as print_message,
         ):
             main.main()
 
-        ingest.assert_not_called()
+        answer.assert_not_called()
+        print_message.assert_called_once_with(
+            "Please enter a question or type 'exit' to quit."
+        )
 
     def test_main_ingest_mode_ingests_without_prompting(self):
         client = object()

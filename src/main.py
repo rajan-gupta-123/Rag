@@ -58,8 +58,15 @@ def main() -> None:
         ingest_documents(client, collection_name)
         return
 
-    user_query = input("What would you like to ask? ")
-    print(answer_question(user_query, client, collection_name))
+    while True:
+        user_query = input("What would you like to ask? ")
+        normalized_query = user_query.strip()
+        if normalized_query.casefold() == "exit":
+            break
+        if not normalized_query:
+            print("Please enter a question or type 'exit' to quit.")
+            continue
+        print(answer_question(normalized_query, client, collection_name))
 
 
 if __name__ == "__main__":
