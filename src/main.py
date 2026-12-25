@@ -6,23 +6,32 @@ from embeddings import create_embeddings
 from establish_connection import create_qdrant_client
 from fetch_files import read_document, fetch_files
 from generate_user_response import call_llm
-from qdrant_client import QdrantClient
+from qdrant_client import QdrantClient, models
 from query_llm import query_llm
 from search import query
-from store_embedding_to_db import store_embedding
+from store_embedding_to_db import store_data_to_embeddings
 
 
-def ingest_documents(client: QdrantClient, collection_name: str) -> None:
+def ingest_documents(client: QdrantClient, base_collection_name: str) -> None:
+    vector_collection_name = f"{base_collection_name}_vector"
+    keyword_collection_name = f"{base_collection_name}_keyword"
+
     for file_path in fetch_files().iterdir():
         if not file_path.is_file():
             continue
         print("---", file_path.name)
         content = read_document(file_path)
         vectors, chunks = create_embeddings(content)
-        store_embedding(
+        store_data_to_embeddings(
             client,
-            collection_name,
-            vectors,
+            vector_collection_name,
+            chunks,
+            document_id=file_path.name,
+            vectors=vectors,
+        )
+        store_data_to_embeddings(
+            client,
+            keyword_collection_name,
             chunks,
             document_id=file_path.name,
         )
@@ -31,11 +40,11 @@ def ingest_documents(client: QdrantClient, collection_name: str) -> None:
 def answer_question(
     user_query: str,
     client: QdrantClient,
-    collection_name: str,
+    base_collection_name: str,
 ) -> str:
     rewritten_query = query_llm(user_query)
     print("query-", rewritten_query)
-    search_results = query(rewritten_query, client, collection_name)
+    search_results = query(rewritten_query, client, base_collection_name)
     context = build_context(search_results)
     return call_llm(user_query, context)
 
@@ -50,12 +59,14 @@ def main() -> None:
     arguments = parser.parse_args()
 
     client = create_qdrant_client()
-    collection_name = os.getenv("COLLECTION_NAME")
-    if not collection_name:
-        raise RuntimeError("Missing required environment variable: COLLECTION_NAME")
+    base_collection_name = os.getenv("BASE_COLLECTION_NAME")
+    if not base_collection_name:
+        raise RuntimeError(
+            "Missing required environment variable: BASE_COLLECTION_NAME"
+        )
 
     if arguments.ingest:
-        ingest_documents(client, collection_name)
+        ingest_documents(client, base_collection_name)
         return
 
     while True:
@@ -66,7 +77,7 @@ def main() -> None:
         if not normalized_query:
             print("Please enter a question or type 'exit' to quit.")
             continue
-        print(answer_question(normalized_query, client, collection_name))
+        print(answer_question(normalized_query, client, base_collection_name))
 
 
 if __name__ == "__main__":

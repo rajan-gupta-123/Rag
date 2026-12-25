@@ -15,7 +15,7 @@ from build_context import build_context
 from generate_user_response import call_llm
 from query_llm import query_llm
 import search
-from store_embedding_to_db import store_embedding
+from store_embedding_to_db import store_data_to_embeddings
 
 
 class FakeQdrantClient:
@@ -23,11 +23,17 @@ class FakeQdrantClient:
         self.points = []
         self.deleted_filter = None
         self.query_arguments = None
+        self.query_calls = []
+        self.query_points_by_collection = {}
         self.payload_schema = {}
         self.created_indexes = {}
+        self.collections = set()
 
     def collection_exists(self, collection_name):
-        return bool(collection_name)
+        return collection_name in self.collections
+
+    def create_collection(self, collection_name, **kwargs):
+        self.collections.add(collection_name)
 
     def get_collection(self, collection_name):
         return SimpleNamespace(
@@ -49,9 +55,12 @@ class FakeQdrantClient:
 
     def query_points(self, **kwargs):
         self.query_arguments = kwargs
-        return SimpleNamespace(
-            points=[
+        self.query_calls.append(kwargs)
+        points = self.query_points_by_collection.get(
+            kwargs["collection_name"],
+            [
                 SimpleNamespace(
+                    id="point-1",
                     payload={
                         "text": "matched chunk",
                         "document_id": "doc-1",
@@ -59,7 +68,10 @@ class FakeQdrantClient:
                     },
                     score=0.9,
                 )
-            ]
+            ],
+        )
+        return SimpleNamespace(
+            points=points,
         )
 
 
@@ -114,7 +126,11 @@ class RagPipelineTests(unittest.TestCase):
             patch("main.os.getenv", return_value="collection"),
             patch(
                 "builtins.input",
-                side_effect=["first question", " second question ", " EXIT "],
+                side_effect=[
+                    "first question",
+                    " second question ",
+                    " EXIT ",
+                ],
             ),
             patch("main.answer_question", side_effect=["answer 1", "answer 2"]) as answer,
             patch("builtins.print"),
@@ -164,6 +180,42 @@ class RagPipelineTests(unittest.TestCase):
 
         ingest.assert_called_once_with(client, "collection")
         user_input.assert_not_called()
+
+    def test_ingest_documents_populates_both_collections_with_the_same_chunks(self):
+        client = object()
+        vectors = [[0.1] * embeddings.EMBEDDING_DIMENSION]
+        chunks = ["shared chunk"]
+
+        with TemporaryDirectory() as directory:
+            document_path = Path(directory) / "sample.docx"
+            document_path.touch()
+            with (
+                patch("main.fetch_files", return_value=Path(directory)),
+                patch("main.read_document", return_value="document text"),
+                patch("main.create_embeddings", return_value=(vectors, chunks)),
+                patch("main.store_data_to_embeddings") as store,
+                patch("builtins.print"),
+            ):
+                main.ingest_documents(client, "collection")
+
+        self.assertEqual(
+            store.call_args_list,
+            [
+                call(
+                    client,
+                    "collection_vector",
+                    chunks,
+                    document_id="sample.docx",
+                    vectors=vectors,
+                ),
+                call(
+                    client,
+                    "collection_keyword",
+                    chunks,
+                    document_id="sample.docx",
+                ),
+            ],
+        )
 
     def test_query_rewriter_requests_only_a_constrained_query_rewrite(self):
         response = SimpleNamespace(output_text="Hrithik Roshan birth date")
@@ -252,73 +304,131 @@ class RagPipelineTests(unittest.TestCase):
     def test_ingestion_uses_stable_ids_and_removes_obsolete_chunks(self):
         client = FakeQdrantClient()
         vectors = [[0.1] * embeddings.EMBEDDING_DIMENSION for _ in range(2)]
+        chunks = ["one", "two"]
 
-        store_embedding(client, "collection", vectors, ["one", "two"], "doc-1")
+        store_data_to_embeddings(
+            client,
+            "collection_vector",
+            chunks,
+            "doc-1",
+            vectors,
+        )
         first_ids = [point.id for point in client.points]
-        store_embedding(client, "collection", vectors, ["one", "two"], "doc-1")
+        store_data_to_embeddings(
+            client,
+            "collection_vector",
+            chunks,
+            "doc-1",
+            vectors,
+        )
 
         self.assertEqual([point.id for point in client.points], first_ids)
         self.assertEqual(
             set(client.created_indexes),
             {"document_id", "chunk_index"},
         )
-        store_embedding(client, "collection", vectors[:1], ["one"], "doc-1")
+        store_data_to_embeddings(
+            client,
+            "collection_vector",
+            chunks[:1],
+            "doc-1",
+            vectors[:1],
+        )
         self.assertEqual(client.deleted_filter.must[1].range.gte, 1)
 
-    def test_search_passes_a_single_embedding_vector_to_qdrant(self):
+    def test_keyword_ingestion_upserts_existing_collection(self):
+        client = FakeQdrantClient()
+        chunks = ["first searchable chunk", "second searchable chunk"]
+
+        store_data_to_embeddings(client, "collection_keyword", chunks, "doc-1")
+        first_ids = [point.id for point in client.points]
+        store_data_to_embeddings(client, "collection_keyword", chunks, "doc-1")
+
+        self.assertEqual([point.id for point in client.points], first_ids)
+        self.assertEqual(len(client.points), len(chunks))
+        self.assertTrue(all(point.vector["keywords"].indices for point in client.points))
+
+    def test_search_fuses_dense_and_sparse_results_with_rrf(self):
         client = FakeQdrantClient()
         vector = [0.2] * embeddings.EMBEDDING_DIMENSION
+        sparse_vector = SimpleNamespace(indices=[17], values=[1.0])
 
-        with patch.object(search, "create_embedding", return_value=vector):
+        def point(point_id, text, chunk_index, score):
+            return SimpleNamespace(
+                id=point_id,
+                payload={
+                    "text": text,
+                    "document_id": "doc-1",
+                    "chunk_index": chunk_index,
+                },
+                score=score,
+            )
+
+        client.query_points_by_collection = {
+            "collection_vector": [
+                point("chunk-1", "dense first", 0, 0.1),
+                point("chunk-2", "both second", 1, 0.9),
+            ],
+            "collection_keyword": [
+                point("chunk-2", "both second", 1, 100.0),
+                point("chunk-3", "sparse second", 2, 0.01),
+            ],
+        }
+
+        with (
+            patch.object(search, "create_embedding", return_value=vector),
+            patch.object(search, "to_sparse_vector", return_value=sparse_vector),
+        ):
             results = search.query("question", client, "collection")
 
-        self.assertEqual(client.query_arguments["query"], vector)
         self.assertEqual(
-            results,
-            [
-                {
-                    "item": "matched chunk",
-                    "score": 0.9,
-                    "document_id": "doc-1",
-                    "chunk_index": 0,
-                }
-            ],
+            [call["collection_name"] for call in client.query_calls],
+            ["collection_vector", "collection_keyword"],
         )
+        self.assertEqual(client.query_calls[0]["query"], vector)
+        self.assertNotIn("using", client.query_calls[0])
+        self.assertIs(client.query_calls[1]["query"], sparse_vector)
+        self.assertEqual(client.query_calls[1]["using"], "keywords")
+        self.assertEqual(
+            [result["item"] for result in results],
+            ["both second", "dense first", "sparse second"],
+        )
+        self.assertEqual(
+            [result["chunk_index"] for result in results],
+            [1, 0, 2],
+        )
+        self.assertAlmostEqual(results[0]["score"], 1 / 62 + 1 / 61)
 
-    def test_build_context_filters_scores_and_adds_paragraph_citations(self):
+    def test_search_rejects_empty_base_collection_name(self):
+        with self.assertRaisesRegex(ValueError, "base_collection_name"):
+            search.query("question", FakeQdrantClient(), "")
+
+    def test_build_context_keeps_low_rrf_scores_and_adds_citations(self):
         context = build_context(
             [
                 {
-                    "item": "Include this passage.",
-                    "score": 0.41,
+                    "item": "First passage.",
+                    "score": 0.032,
+                    "document_id": "doc-1",
+                    "chunk_index": 0,
+                },
+                {
+                    "item": "Second passage.",
+                    "score": 0.016,
                     "document_id": "doc-1",
                     "chunk_index": 1,
-                },
-                {
-                    "item": "Exclude threshold score.",
-                    "score": 0.4,
-                    "document_id": "doc-1",
-                    "chunk_index": 2,
-                },
-                {
-                    "item": "Exclude lower score.",
-                    "score": 0.2,
-                    "document_id": "doc-1",
-                    "chunk_index": 3,
                 },
             ]
         )
 
         self.assertEqual(
             context,
-            "[Source: doc-1, Paragraph 2]\nInclude this passage.",
+            "[Source: doc-1, Paragraph 1]\nFirst passage.\n\n"
+            "[Source: doc-1, Paragraph 2]\nSecond passage.",
         )
 
-    def test_build_context_returns_empty_string_when_nothing_qualifies(self):
-        self.assertEqual(
-            build_context([{"item": "Too weak.", "score": 0.4}]),
-            "",
-        )
+    def test_build_context_returns_empty_string_when_there_are_no_results(self):
+        self.assertEqual(build_context([]), "")
 
     def test_llm_receives_context_and_returns_generated_text(self):
         response = SimpleNamespace(output_text="Hrithik Roshan is 52.")
