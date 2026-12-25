@@ -5,8 +5,6 @@ def build_context(content: list[dict[str, object]]) -> str:
         score = result.get("score")
         if isinstance(score, bool) or not isinstance(score, (int, float)):
             raise TypeError("Each search result must have a numeric score")
-        if score <= 0.4:
-            continue
 
         item = result.get("item")
         if not isinstance(item, str):
